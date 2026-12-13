@@ -1,0 +1,15 @@
+{
+  "name": "aetheria-music-functions",
+  "private": true,
+  "type": "module",
+  "description": "Netlify Functions for the Aetheria music feature (music-search, music-resolve). If your repo already has a package.json, merge the devDependency and scripts instead of replacing it.",
+  "scripts": {
+    "test": "node tests/run-tests.mjs && node tests/contract-with-page.mjs"
+  },
+  "devDependencies": {
+    "@netlify/functions": "latest"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
