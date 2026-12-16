@@ -27,3 +27,4 @@ self.addEventListener('notificationclick',e=>{
 self.addEventListener('pushsubscriptionchange',e=>{
   e.waitUntil(self.clients.matchAll({type:'window',includeUncontrolled:true}).then(l=>l.forEach(c=>c.postMessage({type:'aetheria-push-resync'}))));
 });
+// r10b
