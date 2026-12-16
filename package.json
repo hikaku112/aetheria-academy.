@@ -9,6 +9,9 @@
   "devDependencies": {
     "@netlify/functions": "latest"
   },
+    "dependencies": {
+    "web-push": "^3.6.7"
+  },
   "engines": {
     "node": ">=22"
   }
