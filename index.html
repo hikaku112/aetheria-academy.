@@ -1,4 +1,4 @@
-<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="app-version" content="2026-12-15-r10b">
+<!doctype html><html lang="th"><head><meta charset="utf-8"><meta name="app-version" content="2026-12-20-r11">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="claude:viewport-fit-sides" content="cover">
 <title>Aetheria Academy</title>
@@ -479,6 +479,7 @@ if(!live){
     async deleteAccount(id){if(!adm()||cur().account_role!=='head_admin')throw Error('เฉพาะหัวหน้าผู้ดูแลลบบัญชีได้');const d=clone(),r=d.accounts.find(x=>x.id===id);if(!r)throw Error('ไม่พบบัญชี');if(id===aid)throw Error('ลบบัญชีของตัวเองไม่ได้');if(r.account_role==='head_admin')throw Error('ลบบัญชีหัวหน้าผู้ดูแลไม่ได้');
       const ms=d.members.filter(m=>m.owner===id).map(m=>m.id),ps=d.posts.filter(x=>ms.includes(x.member_id)).map(x=>x.id);
       d.accounts=d.accounts.filter(x=>x.id!==id);d.members=d.members.filter(m=>m.owner!==id);d.profiles=d.profiles.filter(x=>!ms.includes(x.member_id));d.photos=d.photos.filter(x=>!ms.includes(x.member_id));d.posts=d.posts.filter(x=>!ps.includes(x.id));d.comments=d.comments.filter(c=>!ps.includes(c.post_id)&&!ms.includes(c.member_id));d.likes=d.likes.filter(l=>!ps.includes(l.post_id)&&!ms.includes(l.member_id));d.support=(d.support||[]).filter(m=>m.thread_owner!==id&&m.sender_id!==id);commit(d)},
+    imgMissing(){return false},async ensure(){return false},async resign(){return []},expireUrl(){return false},
     async notifLoad(){return []},async notifSync(){return 0},async notifMarkRead(){return 0},
     async pushSave(){throw Error('โหมดทดลองไม่มีระบบแจ้งเตือน')},async pushRemove(){},async pushCheck(){return false},async pushToken(){return null},
     async supportLoad(){return adm()?(data.support||[]).slice():(data.support||[]).filter(m=>m.thread_owner===aid)},
@@ -503,15 +504,58 @@ if(!live){
     reset(){pws={};aid=act=null;for(const k of ['aetheria-v3','aetheria-v4','aetheria-v5','aetheria-v6','aetheria-pw','aetheria-acct','aetheria-active'])keep(k,null);data=JSON.parse(JSON.stringify(SEED))}};
 }
 let sb;
-const signPosts=async out=>{const paths=[...new Set((out.posts||[]).map(p=>p.image).filter(x=>x&&!/^(data:|https?:)/.test(x)))];
-  if(paths.length){const r=await sb.storage.from('post-images').createSignedUrls(paths,3600),map={};if(!r.error)(r.data||[]).forEach(x=>{if(x.signedUrl)map[x.path]=x.signedUrl});out.posts.forEach(p=>{p.image=map[p.image]||(/^(data:|https?:)/.test(p.image)?p.image:'')})}};
+// ===== แคชรูป (r11-A) =====
+// รูปโปรไฟล์/บัตร/แบนเนอร์/อัลบั้มเก็บเป็น base64 ในตาราง profiles และ photos (ก้อนใหญ่มาก) จึงไม่ดึงรวมกับข้อมูลหลักอีก
+// ดึงเฉพาะที่ต้องใช้แล้วเก็บใน IndexedDB (สำรองด้วยหน่วยความจำ) ผูกกับเวอร์ชัน (updated_at) และอายุสูงสุด 12 ชม.
+// ล้างรายการเมื่อรูปถูกแก้/ลบ, เมื่อออกจากระบบ และเมื่อเปลี่ยนเจ้าของบัญชีในเบราว์เซอร์นี้
+const PCOLS=['avatar','card_photo','cover'];
+const IMGC=(()=>{
+ const MAXAGE=12*3600*1000,CAP=30e6,mem=new Map();let size=0,dbp=null;
+ // เวอร์ชัน = เวลาถึงระดับมิลลิวินาทีแบบ UTC (ไม่พึ่ง Date.parse เพราะเบราว์เซอร์ตีความเศษวินาทีไมโครต่างกัน) ใช้เทียบเวลาจากเซิร์ฟเวอร์กับที่หน้าเว็บประทับเอง
+ const ver=x=>{const m=/^(\d{4}-\d\d-\d\d)[T ](\d\d:\d\d:\d\d)(?:\.(\d+))?/.exec(String(x||''));return m?m[1]+'T'+m[2]+'.'+((m[3]||'')+'000').slice(0,3):String(x||'')};
+ const idb=()=>dbp||(dbp=new Promise(res=>{try{const r=indexedDB.open('aetheria-img',1);r.onupgradeneeded=()=>r.result.createObjectStore('i');r.onsuccess=()=>res(r.result);r.onerror=r.onblocked=()=>res(null)}catch(e){res(null)}}));
+ const run=async(mode,f)=>{const db=await idb();if(!db)return;return new Promise(res=>{try{const t=db.transaction('i',mode),q=f(t.objectStore('i'));t.oncomplete=()=>res(q&&q.result);t.onerror=t.onabort=()=>res()}catch(e){res()}})};
+ const put=(k,e)=>{const o=mem.get(k);if(o)size-=o.d.length;mem.delete(k);mem.set(k,e);size+=e.d.length;for(const [kk,v] of mem){if(size<=CAP)break;if(kk===k)continue;mem.delete(kk);size-=v.d.length}};
+ const C={ver,
+  async get(k,v){let e=mem.get(k);if(!e){e=await run('readonly',s=>s.get(k));if(e&&typeof e.d==='string'&&typeof e.t==='number')put(k,e);else e=null}
+   return e&&e.v===v&&Date.now()-e.t<MAXAGE?e.d:undefined},
+  set(k,v,d){d=typeof d==='string'?d:'';const e={v,t:Date.now(),d};put(k,e);return run('readwrite',s=>s.put(e,k))},
+  del(k){const o=mem.get(k);if(o){size-=o.d.length;mem.delete(k)}return run('readwrite',s=>s.delete(k))},
+  delMember(id){return Promise.all(PCOLS.map(c=>C.del('p|'+id+'|'+c)))},
+  clear(){mem.clear();size=0;return run('readwrite',s=>s.clear())},
+  prune(){return run('readwrite',s=>{const c=s.openCursor();c.onsuccess=()=>{const x=c.result;if(!x)return;if(!x.value||Date.now()-x.value.t>3*864e5)x.delete();x.continue()};return c})},
+  // อ่านรูปที่ยังไม่มีในแถวจากแคช (ตรงเวอร์ชันและไม่หมดอายุ) คืนรายการ [แถว,คอลัมน์] ที่ยังขาด
+  async fill(rows,cols){const miss=[];await Promise.all(rows.flatMap(r=>cols.map(async c=>{if(r[c]!==undefined)return;const d=await C.get('p|'+r.member_id+'|'+c,ver(r.updated_at));if(d===undefined)miss.push([r,c]);else r[c]=d})));return miss},
+  // ดึงเฉพาะรูปที่ขาด: อวาตาร์ดึงเป็นชุด, รูปบัตรเป็นชุดเล็ก, แบนเนอร์ทีละคน ดึงพลาดไม่ทำให้เว็บล้ม (รูปนั้นแค่ไม่แสดง)
+  async fetchProf(miss){const by={};miss.forEach(([r,c])=>(by[c]||=[]).push(r));
+   for(const c of Object.keys(by)){const rows=by[c],per=c==='cover'?1:c==='avatar'?25:6;
+    for(let i=0;i<rows.length;i+=per){const part=rows.slice(i,i+per),x=await sb.from('profiles').select('member_id,updated_at,'+c).in('member_id',part.map(r=>r.member_id));if(x.error)continue;
+     for(const g of x.data||[]){const r=part.find(q=>q.member_id===g.member_id);if(!r)continue;const d=typeof g[c]==='string'?g[c]:'';r[c]=d;await C.set('p|'+g.member_id+'|'+c,ver(g.updated_at),d)}}}},
+  async fillPhotos(rows){const miss=[];await Promise.all(rows.map(async r=>{if(r.image!==undefined)return;const d=await C.get('ph|'+r.id,'1');if(d===undefined)miss.push(r);else r.image=d}));return miss},
+  async fetchPhotos(miss){for(let i=0;i<miss.length;i+=4){const part=miss.slice(i,i+4),x=await sb.from('photos').select('id,image').in('id',part.map(r=>r.id));if(x.error)continue;
+   for(const g of x.data||[]){const r=part.find(q=>q.id===g.id);if(!r)continue;const d=typeof g.image==='string'?g.image:'';r.image=d;await C.set('ph|'+g.id,'1',d)}}}};
+ return C})();
+// ===== ลิงก์รูปโพสต์ (r11-D) =====
+// Signed URL อายุ 1 ชม. เก็บไว้ใช้ซ้ำได้จนเหลือเวลาไม่ถึง 10 นาที (ลิงก์เดิม = เบราว์เซอร์ใช้แคชรูปเดิม ไม่โหลดซ้ำ)
+// ไม่ใช้ลิงก์ที่ใกล้หมดอายุ: เหลือน้อยกว่าเกณฑ์จะขอใหม่ และหน้าที่เปิดค้างไว้จะถูกสลับลิงก์ให้เองโดยไม่วาดหน้าใหม่
+const SIGN_TTL=3600,SIGN_MARGIN=600e3,SIGNC=new Map(),isPath=x=>!!x&&!/^(data:|https?:)/.test(x);
+const signFresh=c=>!!c&&c.exp-Date.now()>SIGN_MARGIN;
+async function signPaths(paths){const need=[...new Set(paths)].filter(x=>!signFresh(SIGNC.get(x)));
+  if(need.length){const t0=Date.now(),r=await sb.storage.from('post-images').createSignedUrls(need,SIGN_TTL);
+   if(!r.error)(r.data||[]).forEach(x=>{if(x.signedUrl&&x.path)SIGNC.set(x.path,{url:x.signedUrl,exp:t0+SIGN_TTL*1e3-3e4})});
+   for(const [k,c] of SIGNC)if(c.exp<=Date.now())SIGNC.delete(k)}}   // ล้างรายการหมดอายุ (ขอใหม่ไม่ได้ก็ไม่หยิบลิงก์ที่หมดอายุไปใช้)
+const signUrl=pth=>{const c=SIGNC.get(pth);return c&&c.exp>Date.now()?c.url:''};
+const signPosts=async out=>{const ps=out.posts||[];await signPaths(ps.map(p=>p.image).filter(isPath));
+  ps.forEach(p=>{if(isPath(p.image)){p._path=p.image;p.image=signUrl(p.image)}})};
 const fe=m=>{m=String(m||'');return /DataCloneError|postMessage/i.test(m)?'หน้าตัวอย่างในแชตใช้เชื่อมฐานข้อมูลไม่ได้ ให้ดาวน์โหลดไฟล์ไปเปิดในเบราว์เซอร์ หรือเปิดจากลิงก์เว็บจริง':/email_address_invalid|email address .* is invalid/i.test(m)?'ระบบอีเมลสมมติถูกปฏิเสธ: โดเมน emailDomain ใน CONFIG ใช้ไม่ได้ (ห้ามเป็น example/test) แจ้งผู้พัฒนา':/failed to fetch|networkerror|load failed/i.test(m)?'เชื่อมต่อ Supabase ไม่ได้ ตรวจอินเทอร์เน็ตหรือค่า supabaseUrl ใน CONFIG':/invalid api key|apikey|jwt/i.test(m)?'Publishable Key ไม่ถูกต้องหรือถูกปิดใช้งาน ตรวจค่า supabaseKey ใน CONFIG':/invalid login credentials/i.test(m)?'ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง':/email not confirmed/i.test(m)?'บัญชียังไม่ยืนยันอีเมล ผู้ดูแลต้องปิด Confirm email ใน Supabase':/already registered|already been registered/i.test(m)?'ชื่อผู้ใช้นี้มีคนใช้แล้ว':/row-level security|permission denied/i.test(m)?'คุณไม่มีสิทธิ์ทำรายการนี้':/rate limit|too many/i.test(m)?'ทำรายการถี่เกินไป รอสักครู่แล้วลองใหม่':/password.*(least|short|weak)|weak password/i.test(m)?'รหัสผ่านสั้นหรือง่ายเกินไป ควรยาวอย่างน้อย 8 ตัว':/does not exist|schema cache/i.test(m)?'ฐานข้อมูลยังติดตั้งไม่ครบ ตรวจว่ารันไฟล์ SQL ในโฟลเดอร์ supabase/ ครบแล้ว':m};
 const ok=r=>{if(r.error)throw Error(fe(r.error.message));return r.data};
 return {live, persisted:true,
   async init(){await new Promise((res,rej)=>{const s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js';s.onload=res;s.onerror=()=>rej(Error('โหลดระบบฐานข้อมูลไม่ได้'));document.head.appendChild(s)});
-    sb=supabase.createClient(C.supabaseUrl,C.supabaseKey);const h=await sb.from('places').select('id').limit(1);if(h.error)throw Error(fe(h.error.message))},
+    sb=supabase.createClient(C.supabaseUrl,C.supabaseKey);const h=await sb.from('places').select('id').limit(1);if(h.error)throw Error(fe(h.error.message));IMGC.prune()},
   async me(){const v=await this._me0();this._me=v;this._meAt=Date.now();return v},
   async _me0(){const {data}=await sb.auth.getSession();if(!data.session)return null;const uid=data.session.user.id;let acct=null;
+    // แคชรูปเป็นของเบราว์เซอร์นี้: ถ้าเจ้าของบัญชีเปลี่ยนไปจากครั้งก่อนให้ล้างทิ้ง
+    try{if(localStorage.getItem('aetheria-imgowner')!==uid){await IMGC.clear();localStorage.setItem('aetheria-imgowner',uid)}}catch(e){}
     for(const col of ['id']){const r=await sb.from('accounts').select('*').eq(col,uid).maybeSingle();if(!r.error&&r.data){acct=r.data;break}}
     if(!acct)return null;
     const cs=ok(await sb.from('members').select('*').eq('owner',acct.id));let act=null;try{act=localStorage.getItem('aetheria-active')}catch(e){}
@@ -519,20 +563,36 @@ return {live, persisted:true,
     return {...(c||{id:'',full_name:acct.display_name||acct.username}),acct,hasChar:!!c,role:adm?'admin':(c?.role||'member'),_pending:acct.status!=='approved'}},
   setActive(id){this._me=null;try{localStorage.setItem('aetheria-active',id)}catch(e){}},
   async login(id,password){this._me=null;ok(await sb.auth.signInWithPassword({email:id.toLowerCase()+'@'+C.emailDomain,password}));if(!await this.me()){await sb.auth.signOut();throw Error('บัญชีนี้ยังไม่มีข้อมูลในระบบ ติดต่อผู้ดูแล')}},
-  async logout(){this._me=null;ok(await sb.auth.signOut())},
+  async logout(){this._me=null;SIGNC.clear();await IMGC.clear();ok(await sb.auth.signOut())},
   async usingTempPassword(){const {data}=await sb.auth.getSession();return !!data.session&&!data.session.user.user_metadata?.pw_changed},
   async changePassword(old,pw){const {data}=await sb.auth.getSession();if(!data.session)throw Error('กรุณาเข้าสู่ระบบก่อน');
     if((await sb.auth.signInWithPassword({email:data.session.user.email,password:old})).error)throw Error('ยืนยันรหัสผ่านปัจจุบันไม่สำเร็จ');
     ok(await sb.auth.updateUser({password:pw,data:{pw_changed:true}}))},
-  async load(){const out={};await Promise.all(TABLES.map(async t=>out[t]=ok(await sb.from(t).select('*').order(key(t)))));
-    await Promise.all(['accounts','posts','comments','likes'].map(async t=>{try{out[t]=ok(await sb.from(t).select('*').order(key(t)))}catch(e){out[t]=[]}}));
-    await signPosts(out);
+  // r11-A: profiles/photos ดึงเฉพาะคอลัมน์ข้อความ (ไม่มี avatar/card_photo/cover/image) แล้วเติมรูปจากแคชหรือดึงเฉพาะที่ขาด
+  // อวาตาร์เติมให้ทุกคน (ใช้ในรายชื่อ/โพสต์) ส่วนแบนเนอร์ รูปบัตร และอัลบั้มเติมตอนเปิดโปรไฟล์นั้น (ensure)
+  // r11-B: load(parts) โหลดเป็นกลุ่มได้ core=สมาชิก/โปรไฟล์/ข่าว/สถานที่/อัลบั้ม, acct=บัญชี, social=โพสต์/คอมเมนต์/ไลก์ (ไม่ระบุ = ทั้งหมดเหมือนเดิม)
+  async load(parts){const P=new Set(parts||['core','acct','social']),out={},SEL={profiles:'member_id,intro,hobby,full_name,nickname,birthday,hometown,card,banner,music,updated_at',photos:'id,member_id,caption,created_at'},opt=['accounts','posts','comments','likes'].filter(t=>t==='accounts'?P.has('acct'):P.has('social'));
+    if(P.has('core'))await Promise.all(TABLES.map(async t=>out[t]=ok(await sb.from(t).select(SEL[t]||'*').order(key(t)))));
+    await Promise.all(opt.map(async t=>{try{out[t]=ok(await sb.from(t).select('*').order(key(t)))}catch(e){out[t]=[]}}));
+    await Promise.all([P.has('social')?signPosts(out):0,P.has('core')?IMGC.fill(out.profiles,['avatar']).then(m=>IMGC.fetchProf(m)).catch(()=>{}):0]);
     return out},
+  imgMissing(d,ids){return ids.some(id=>{const p=d.profiles.find(x=>x.member_id===id);return (!!p&&PCOLS.some(c=>p[c]===undefined))||d.photos.some(x=>x.member_id===id&&x.image===undefined)})},
+  async ensure(d,ids){try{const rows=ids.map(id=>d.profiles.find(x=>x.member_id===id)).filter(Boolean),ph=d.photos.filter(x=>ids.includes(x.member_id));
+    const [m1,m2]=await Promise.all([IMGC.fill(rows,PCOLS),IMGC.fillPhotos(ph)]);await Promise.all([IMGC.fetchProf(m1),IMGC.fetchPhotos(m2)])}catch(e){}return true},
   // โหลดเฉพาะโพสต์/คอมเมนต์/ไลก์ (ใช้หลังกดไลก์/คอมเมนต์/โพสต์ เพื่อไม่ต้องโหลดทั้งเว็บใหม่) ถ้าโหลดพลาดจะโยน error ให้ผู้เรียกตัดสินใจ
   async loadSocial(){const out={};await Promise.all(['posts','comments','likes'].map(async t=>{out[t]=ok(await sb.from(t).select('*').order(key(t)))}));await signPosts(out);return out},
   // update ก่อน ถ้าไม่มีแถวจึง insert และนับว่าสำเร็จเมื่อฐานข้อมูลคืนแถวกลับมา
-  async save(t,row){const k=key(t);const hit=ok(await sb.from(t).update(row).eq(k,row[k]).select(k));if(!hit.length){const add=ok(await sb.from(t).insert(row).select(k));if(!add.length)throw Error('บันทึกไม่สำเร็จ')}},
-  async remove(t,id){const gone=ok(await sb.from(t).delete().eq(key(t),id).select(key(t)));if(!gone.length)throw Error('ลบไม่สำเร็จ')},
+  async save(t,row){const k=key(t);let up=row,stamp=null;
+    // แก้รูปโปรไฟล์: ประทับเวลาเองเป็นเวอร์ชันของแคชรูป (ตาราง profiles ไม่มี trigger อัปเดต updated_at ให้)
+    if(t==='profiles'&&PCOLS.some(c=>c in row)){stamp=new Date().toISOString();up={...row,updated_at:stamp}}
+    let r=await sb.from(t).update(up).eq(k,row[k]).select(k);
+    if(r.error&&stamp){stamp=null;r=await sb.from(t).update(row).eq(k,row[k]).select(k)}   // เขียน updated_at ไม่ได้: ถอยกลับเป็นแบบเดิม (แคชจะหมดอายุตามเวลา)
+    const hit=ok(r);let added=false;
+    if(!hit.length){const add=ok(await sb.from(t).insert(row).select(k));if(!add.length)throw Error('บันทึกไม่สำเร็จ');added=true}
+    if(t==='profiles'){for(const c of PCOLS){if(!(c in row))continue;const kk='p|'+row.member_id+'|'+c;if(!added&&stamp)await IMGC.set(kk,IMGC.ver(stamp),row[c]);else await IMGC.del(kk)}}
+    else if(t==='photos'&&typeof row.image==='string')await IMGC.set('ph|'+row.id,'1',row.image)},
+  async remove(t,id){const gone=ok(await sb.from(t).delete().eq(key(t),id).select(key(t)));if(!gone.length)throw Error('ลบไม่สำเร็จ');
+    if(t==='photos')await IMGC.del('ph|'+id);else if(t==='members')await IMGC.delMember(id)},
   // โพสต์/คอมเมนต์/ไลก์: ฐานข้อมูลเติม owner_id เองจากตัวละคร และ RLS คุมสิทธิ์ (ดูโฟลเดอร์ supabase/)
   async _char(){const c=(this._me&&Date.now()-this._meAt<15000)?this._me:await this.me();if(!c||!c.hasChar||c._pending||c.approval!=='approved')throw Error('ตัวละครต้องได้รับอนุมัติก่อนจึงจะโพสต์ได้');return c},
   async _up(url,aid){const m=/^data:image\/(png|jpe?g|webp|gif);base64,/.exec(url||'');if(!m)throw Error('ไฟล์รูปไม่ถูกต้อง');const blob=await (await fetch(url)).blob(),path=aid+'/'+crypto.randomUUID()+'.'+(m[1]==='jpeg'?'jpg':m[1]);
@@ -541,7 +601,12 @@ return {live, persisted:true,
     ok(await sb.from('posts').insert({member_id:c.id,body,image:image?await this._up(image,c.acct.id):''}))},
   async editPost(id,t){const body=(t||'').trim().slice(0,500),hit=ok(await sb.from('posts').update({body,edited_at:new Date().toISOString()}).eq('id',id).select('id'));if(!hit.length)throw Error('คุณไม่มีสิทธิ์แก้โพสต์นี้')},
   async delPost(id){const old=ok(await sb.from('posts').select('image').eq('id',id).maybeSingle()),gone=ok(await sb.from('posts').delete().eq('id',id).select('id'));if(!gone.length)throw Error('คุณไม่มีสิทธิ์ลบโพสต์นี้');
-    const im=old?.image||'',m=/\/post-images\/(.+)$/.exec(im),pth=m?decodeURIComponent(m[1].split('?')[0]):(/^(data:|https?:)/.test(im)?'':im);if(pth)await sb.storage.from('post-images').remove([pth])},
+    const im=old?.image||'',m=/\/post-images\/(.+)$/.exec(im),pth=m?decodeURIComponent(m[1].split('?')[0]):(/^(data:|https?:)/.test(im)?'':im);if(pth){await sb.storage.from('post-images').remove([pth]);SIGNC.delete(pth)}},
+  // สลับลิงก์ที่ใกล้หมดอายุของโพสต์ที่โหลดไว้แล้ว คืนรายการ [ลิงก์เก่า, ลิงก์ใหม่] (ลิงก์เก่าว่าง = เดิมไม่มีรูป ผู้เรียกต้องวาดใหม่)
+  async resign(posts){const st=(posts||[]).filter(p=>p._path&&!signFresh(SIGNC.get(p._path)));if(!st.length)return [];
+    try{await signPaths(st.map(p=>p._path))}catch(e){return []}
+    const ch=[];st.forEach(p=>{const u=signUrl(p._path);if(u&&u!==p.image){ch.push([p.image,u]);p.image=u}});return ch},
+  expireUrl(posts,url){const p=(posts||[]).find(x=>x._path&&x.image===url);if(!p)return false;SIGNC.delete(p._path);return true},
   async roles(){const r=await sb.rpc('member_roles');if(r.error)return {};const o={};(r.data||[]).forEach(x=>o[x.member_id]=x.account_role);return o},
   async addComment(pid,t,parent){const c=await this._char(),body=(t||'').trim();if(!body)throw Error('กรอกข้อความก่อน');if(body.length>300)throw Error('ข้อความยาวเกิน 300 ตัวอักษร');const row={post_id:pid,member_id:c.id,body};if(parent)row.parent_id=parent;ok(await sb.from('comments').insert(row))},
   async editComment(id,t){const body=(t||'').trim().slice(0,300),hit=ok(await sb.from('comments').update({body,edited_at:new Date().toISOString()}).eq('id',id).select('id'));if(!hit.length)throw Error('คุณไม่มีสิทธิ์แก้ความคิดเห็นนี้')},
@@ -561,6 +626,10 @@ return {live, persisted:true,
   async deleteAccount(id){try{const l=await sb.storage.from('post-images').list(id,{limit:1000}),paths=(l.data||[]).filter(f=>f.name).map(f=>id+'/'+f.name);if(paths.length)await sb.storage.from('post-images').remove(paths)}catch(e){}
     const r=await sb.rpc('admin_delete_account',{p_target:id});if(r.error)throw Error(fe(r.error.message))},
   async supportLoad(){return ok(await sb.from('support_messages').select('*').order('created_at'))},
+  // r11-C: ดึงเฉพาะข้อความที่ใหม่กว่า since (ถอยหลัง 2 นาทีกันข้อความที่ commit ช้า ผู้เรียกรวมตาม id จึงไม่ซ้ำ) และสถานะอ่านของข้อความที่ยังไม่อ่านที่มีอยู่
+  async supportDelta(since,unreadIds){const t=Date.parse(since),from=isNaN(t)?since:new Date(t-12e4).toISOString(),ids=(unreadIds||[]).slice(0,200);
+    const [rows,reads]=await Promise.all([sb.from('support_messages').select('*').gte('created_at',from).order('created_at').then(ok),ids.length?sb.from('support_messages').select('id,read_at').in('id',ids).then(ok):[]]);
+    return {rows,reads}},
   async supportSend(tid,t){t=(t||'').trim();if(!t)throw Error('กรอกข้อความก่อน');if(t.length>1000)throw Error('ข้อความยาวเกิน 1000 ตัวอักษร');const u=(await sb.auth.getUser()).data.user;if(!u)throw Error('ต้องเข้าสู่ระบบก่อน');const r=ok(await sb.from('support_messages').insert({thread_owner:tid,sender_id:u.id,body:t}).select('id'));if(!r.length)throw Error('ส่งข้อความไม่สำเร็จ')},
   async supportRead(tid){const u=(await sb.auth.getUser()).data.user;if(!u)return;ok(await sb.from('support_messages').update({read_at:new Date().toISOString()}).eq('thread_owner',tid).neq('sender_id',u.id).is('read_at',null).select('id'))},
   // แจ้งเตือน: อ่านจาก view notifications_feed (RLS: เห็นเฉพาะของตัวเอง) และเรียก RPC เท่านั้น ไม่เขียนตารางตรง
@@ -621,7 +690,18 @@ let openR=new Set(),replyTo=null,ROLEMAP={};
 const prof=id=>{const p=data.profiles.find(p=>p.member_id===id)||{member_id:id,avatar:'',card_photo:'',cover:'',intro:'',hobby:'',card:{}};return (p.card&&(p.card.ox||p.card.oy))||(p.banner&&(p.banner.ox||p.banner.oy))?{...p,card:{...p.card,ox:0,oy:0},banner:{...p.banner,ox:0,oy:0}}:p};
 const nameOf=m=>prof(m.id).full_name||m.full_name;
 const photosOf=id=>data.photos.filter(p=>p.member_id===id).sort((a,b)=>String(b.created_at).localeCompare(String(a.created_at)));
-const refresh=async()=>{me=await STORE.me();tempPw=await STORE.usingTempPassword();data=await STORE.load();data.accounts||=[];data.posts||=[];data.comments||=[];data.likes||=[];try{ROLEMAP=await STORE.roles()}catch(e){ROLEMAP={}}loadNotifs(false);await loadSupport(true)};
+// รูปที่หน้าปัจจุบันต้องใช้นอกจากอวาตาร์ (แบนเนอร์ รูปบัตร อัลบั้ม): หน้าโปรไฟล์ของคนนั้น และหน้าแก้ไขโปรไฟล์ของตัวละครที่ใช้อยู่
+const imgWant=()=>{const w=[];if(route&&route.startsWith('person-'))w.push(route.slice(7));if(route==='my-profile'&&me?.id)w.push(me.id);return w};
+// r11-B: refresh(กลุ่ม) โหลดเฉพาะส่วนที่การกระทำนั้นเปลี่ยนจริง (เว้นวรรคได้หลายกลุ่ม) ไม่ระบุ = ทุกกลุ่มเหมือนเดิม
+// me=บัญชี/ตัวละครที่ใช้อยู่  core=สมาชิก โปรไฟล์ ข่าว สถานที่ อัลบั้ม  acct=รายชื่อบัญชี  social=โพสต์ คอมเมนต์ ไลก์  roles=ระดับสิทธิ์  aux=แชตและแจ้งเตือน (ปกติมีตัวดึงเป็นรอบอยู่แล้ว จึงโหลดซ้ำเฉพาะตอนเปลี่ยนบัญชี)
+const refresh=async w=>{const A=new Set((w||'me core acct social roles aux').split(' '));
+ if(A.has('me')){me=await STORE.me();tempPw=await STORE.usingTempPassword()}
+ const parts=['core','acct','social'].filter(x=>A.has(x));
+ if(parts.length)data={...data,...await STORE.load(parts)};
+ data.accounts||=[];data.posts||=[];data.comments||=[];data.likes||=[];
+ await STORE.ensure(data,imgWant());
+ if(A.has('roles')){try{ROLEMAP=await STORE.roles()}catch(e){ROLEMAP={}}}
+ if(A.has('aux')){loadNotifs(false);await loadSupport(true)}};
 // เก็บข้อความที่พิมพ์ค้างในฟอร์มโพสต์/คอมเมนต์ไว้ตอนวาดหน้าเดิมใหม่ (ไม่ทำตอนเปลี่ยนหน้า และข้ามฟอร์มที่เพิ่งส่งสำเร็จ)
 // หมายเหตุ: ฟอร์มที่มีช่องชื่อ id ทำให้ form.id ไม่ใช่ข้อความ จึงต้องอ่านด้วย getAttribute
 const KEEP=['newpost','newcomment','newreply','editpost','editcomment'], fk=f=>(f.getAttribute('id')||'')+'|'+(f.elements.namedItem('id')?.value||'');
@@ -748,7 +828,7 @@ async function pendOk(){const m=ms.pend;if(!m||!draft)return;const r=parseMusic(
  const next={url:r.url,title:String(m.title||'').trim().slice(0,80),artist:String(m.artist||'').trim().slice(0,80),cover:safeCover(m.cover)};
  // บันทึกเฉพาะคอลัมน์เพลงของตัวละครนี้ ไม่เขียนทับข้อมูลโปรไฟล์ส่วนอื่นที่ยังแก้ค้างอยู่
  await STORE.save('profiles',{member_id:me.id,music:cleanMusic(next)});
- draft.music=next;ms.pend=null;ms.res=[];ms.msg='';ms.q='';ms.link='';await refresh();render();done()}
+ draft.music=next;ms.pend=null;ms.res=[];ms.msg='';ms.q='';ms.link='';await refresh('core');render();done()}
 const pendCancel=()=>{ms.pend=null;ms.link='';render()}
 const pendHtml=()=>{const m=ms.pend;if(!m)return '';const r=parseMusic(m.url);if(!r.type)return '';const cv=coverOf(m,r);
  return `<div class="mpend" role="group" aria-label="ตัวอย่างเพลงก่อนเพิ่ม"><h4>ตัวอย่างก่อนเพิ่ม</h4><div class="msit">${cv?`<img loading="lazy" decoding="async" referrerpolicy="no-referrer" src="${esc(cv)}" alt="">`:''}<span><b>♪ ${esc(m.title||'ยังไม่ได้ตั้งชื่อเพลง')}</b><small>${esc([m.artist,PLAT[r.type]].filter(Boolean).join(' · '))}</small></span></div><label>ชื่อเพลง<input data-pend="title" maxlength="80" value="${esc(m.title)}"></label><label>ชื่อศิลปิน<input data-pend="artist" maxlength="80" value="${esc(m.artist)}"></label><div class="row"><button type="button" class="btn small gold" data-mpok>ยืนยันเพิ่มเพลง</button><button type="button" class="btn small" data-mpno>ยกเลิก</button><a class="btn small" href="${esc(r.url)}" target="_blank" rel="noopener noreferrer">ดูที่ ${PLAT[r.type]} ↗</a></div></div>`}
@@ -768,8 +848,11 @@ async function musicToggle(b){const box=b.closest('.music'),pn=box.querySelector
  const hint=block?note:kind==='audio'?'':'ถ้าเครื่องเล่นขึ้นข้อความว่าเล่นไม่ได้ กดเปิดที่ต้นทางด้านล่างได้';
  pn.innerHTML=`${player}<p class=\"meta mnote\" role=\"status\">${esc(hint)}</p><div class=\"mact\"><a class=\"btn small\" href=\"${esc(url)}\" target=\"_blank\" rel=\"noopener noreferrer\">เปิดที่ ${PLAT[kind]} ↗</a>${mine?`${box.dataset.mself==='1'?'<a class=\"btn small\" href=\"#my-profile\">เปลี่ยนเพลง</a>':''}<button type=\"button\" class=\"btn small danger\" data-mdel=\"${esc(mine)}\">ลบเพลง</button>`:''}</div>`}
 async function musicDelete(b){if(!b.dataset.arm){b.dataset.arm='1';b.textContent='กดอีกครั้งเพื่อยืนยันลบ';return}
- await STORE.save('profiles',{member_id:b.dataset.mdel,music:{}});await refresh();render();done()}
+ await STORE.save('profiles',{member_id:b.dataset.mdel,music:{}});await refresh('core');render();done()}
+const retriedImg=new Set();
 document.addEventListener('error',e=>{const t=e.target;if(!t||!t.tagName)return;
+ // รูปโพสต์โหลดไม่ขึ้นเพราะลิงก์หมดอายุ (เช่นเครื่องหลับค้างไว้): ขอลิงก์ใหม่ให้ 1 ครั้งต่อลิงก์
+ if(t.tagName==='IMG'&&/\/object\/sign\/post-images\//.test(t.getAttribute('src')||'')){const u=t.getAttribute('src');if(!retriedImg.has(u)&&STORE.expireUrl(data.posts,u)){retriedImg.add(u);freshImgs()}return}
  if(t.tagName==='IMG'&&t.closest('.mcov,.msit')){t.style.display='none'}
  else if(t.tagName==='AUDIO'&&t.closest('.mpanel')){const n=t.closest('.mpanel').querySelector('.mnote');if(n)n.textContent='เล่นไฟล์เสียงนี้ไม่ได้ ลิงก์อาจเสียหรือเบราว์เซอร์ไม่รองรับรูปแบบนี้ กดเปิดที่ต้นทางได้'}},true);
 async function readImg(f,k){const head=new Uint8Array(await f.slice(0,12).arrayBuffer()),sig=String.fromCharCode(...head.slice(0,6));
@@ -838,9 +921,24 @@ let support=[],supportOK=true,supportSig='',chat={open:false,thread:null,draft:'
 const isStaff=()=>!!me?.acct&&['admin','head_admin'].includes(me.acct.account_role)&&me.acct.status==='approved';
 const unreadN=()=>support.filter(m=>!m.read_at&&(isStaff()?m.sender_id===m.thread_owner:m.sender_id!==m.thread_owner)).length;
 let chatUid='';
-async function loadSupport(force){const u=me?.acct?.id||'';if(u!==chatUid){chatUid=u;chat={open:false,thread:null,draft:''};support=[];supportSig='';paintChat()}if(!u)return;
- try{const r=await STORE.supportLoad(),sg=r.map(m=>m.id+(m.read_at?1:0)).join();supportOK=true;if(force||sg!==supportSig){support=r;supportSig=sg;paintChat()}}
- catch(e){supportOK=false;support=[];supportSig='';paintChat()}}
+const POLL={act:Date.now(),last:0,sup:0,gone:0,timer:0,busy:false,full:false};
+let supportAt='',supportN=0,supportQ=Promise.resolve();
+const supportOrder=(a,b)=>a.created_at<b.created_at?-1:a.created_at>b.created_at?1:0;
+// เรียกซ้อนกันได้ (ส่งข้อความ/อ่านแล้ว/รอบดึง) จะต่อคิวทีละรอบ ไม่ให้ผลที่ช้ากว่าทับผลที่ใหม่กว่า
+function loadSupport(force){return supportQ=supportQ.then(()=>loadSupport0(force),()=>loadSupport0(force))}
+async function loadSupport0(force){const u=me?.acct?.id||'';if(u!==chatUid){chatUid=u;chat={open:false,thread:null,draft:''};support=[];supportSig='';supportAt='';supportN=0;paintChat()}if(!u)return;
+ try{
+  // ปกติดึงเฉพาะส่วนต่าง; ดึงทั้งหมดเมื่อเริ่มต้น/เพิ่งผิดพลาด/ครบทุก 20 รอบ (จับข้อความที่ถูกลบ)/กลับมาหลังหายไปนาน
+  const inc=!!STORE.supportDelta&&!!supportAt&&supportOK&&!POLL.full&&(supportN+1)%20!==0;POLL.full=false;supportN++;
+  let r;
+  if(inc){const d=await STORE.supportDelta(supportAt,support.filter(m=>!m.read_at).map(m=>m.id)),by=new Map(support.map(m=>[m.id,m]));
+   d.rows.forEach(m=>by.set(m.id,m));d.reads.forEach(x=>{const m=by.get(x.id);if(m&&x.read_at)by.set(x.id,{...m,read_at:x.read_at})});
+   r=[...by.values()].sort(supportOrder)}
+  else r=await STORE.supportLoad();
+  const sg=r.map(m=>m.id+(m.read_at?1:0)).join();supportOK=true;
+  supportAt=r.reduce((a,m)=>m.created_at>a?m.created_at:a,'');
+  if(force||sg!==supportSig){support=r;supportSig=sg;paintChat()}}
+ catch(e){supportOK=false;support=[];supportSig='';supportAt='';paintChat()}}
 // ส่งข้อความแชต (ใช้ร่วมกันทั้งปุ่มส่งและปุ่ม Enter): ล้างช่องพิมพ์ทันที ถ้าส่งไม่สำเร็จจะคืนข้อความให้ ข้อความที่พิมพ์ต่อระหว่างรอจะไม่หาย
 async function sendChat(){const ta=$('#chatin'),raw=ta?ta.value:(chat.draft||''),t=raw.trim(),tid=isStaff()?chat.thread:me.acct.id;
  if(!t)throw Error('พิมพ์ข้อความก่อนส่ง');if(!tid)throw Error('เลือกการสนทนาก่อน');
@@ -855,7 +953,7 @@ document.addEventListener('keydown',e=>{const x=e.target;if(!x||x.id!=='chatin'|
 async function markRead(tid){try{await STORE.supportRead(tid)}catch(e){}await loadSupport(true)}
 // ===== แจ้งเตือน (r7) =====
 // ข้อมูลมาจาก notifications_feed เท่านั้น ถ้ายังไม่ติดตั้ง SQL (หรืออ่านไม่ได้) กระดิ่งจะไม่แสดงและเว็บทำงานปกติ
-let notifs=[],notifOK=false,notifTried=false,notifSig='',notifUid='',notifSynced=false,notifTick=0,notifBusy=false,notifLast='';
+let notifs=[],notifOK=false,notifTried=false,notifSig='',notifUid='',notifSynced=false,notifAt=0,notifBusy=false,notifLast='';
 const notifSigOf=a=>a.map(n=>n.id+(n.read_at?1:0)).join();
 const notifShown=()=>!!me?.acct;     // r7b: แสดงเสมอเมื่อล็อกอิน สถานะระบบแสดงในแผ่นรายการ
 const notifUnread=()=>notifs.filter(n=>!n.read_at).length;
@@ -901,7 +999,8 @@ async function loadNotifs(force){
  const u=me?.acct?.id||'';
  if(u!==notifUid){notifUid=u;notifs=[];notifOK=false;notifTried=false;notifSig='';notifSynced=false;notifLast='';paintNotif()}
  if(!u||!STORE.live)return;
- if(notifTried&&!notifOK&&!force)return;      // ยังไม่พร้อม: ไม่ยิงซ้ำถี่ ๆ (ลองใหม่อัตโนมัติทุก ~5 นาที หรือกดปุ่มลองใหม่)
+ if(notifTried&&!notifOK&&!force)return;
+ notifAt=Date.now();      // ยังไม่พร้อม: ไม่ยิงซ้ำถี่ ๆ (ลองใหม่อัตโนมัติทุก ~5 นาที หรือกดปุ่มลองใหม่)
  try{
   if(!notifSynced){notifSynced=true;try{await STORE.notifSync()}catch(e){}}   // ประกาศล่วงหน้าที่ถึงวันเผยแพร่แล้ว
   const r=await STORE.notifLoad(),sg=notifSigOf(r),was=notifOK,wasTried=notifTried;
@@ -1058,8 +1157,23 @@ function paintChat(){const el=$('#chat');if(!el)return;if(!me?.acct||!route||rou
  const l=el.querySelector('.chatmsgs');el.dataset.view=view;if(l)l.scrollTop=(stick||!sameView||wasBottom)?l.scrollHeight:keepTop;stick=false;
  if(hadFocus){const x=el.querySelector('#chatin');if(x){x.focus({preventScroll:true});if(sel)try{x.setSelectionRange(sel[0],sel[1])}catch(_){}}}}
 document.body.insertAdjacentHTML('beforeend','<div id="chat"></div>');
-setInterval(()=>{if(me?.acct&&!document.hidden)loadSupport()},30000);
-setInterval(()=>{if(me?.acct&&!document.hidden){notifTick++;loadNotifs(!notifOK&&notifTick%10===0)}},30000);
+// r11-C: ตัวจัดรอบดึงข้อมูลเดียวสำหรับแชต+แจ้งเตือน: ทุก 30 วิขณะใช้งาน (หรือเปิดแชตอยู่), 90 วิเมื่อไม่มีการโต้ตอบเกิน 2 นาที, หยุดเมื่อแท็บถูกซ่อน
+// เมื่อกลับมาที่แท็บ ดึงทันที (ถ้าหายไปเกิน 10 นาทีดึงแชตใหม่ทั้งหมด) ระบบที่ยังไม่พร้อมจะไม่ถูกยิงซ้ำถี่ (แจ้งเตือนลองใหม่ได้ทุก 5 นาที)
+const pollMs=()=>(Date.now()-POLL.act>12e4&&!chat.open)?9e4:3e4;
+// สลับลิงก์รูปโพสต์ที่ใกล้หมดอายุในหน้าที่เปิดอยู่ (ตรวจในเครื่อง ไม่ยิงคำขอถ้ายังไม่ถึงเกณฑ์)
+async function freshImgs(){try{const ch=await STORE.resign(data.posts);if(!ch.length)return;let redraw=false;
+  for(const [o,n] of ch){if(!o){redraw=true;continue}document.querySelectorAll('img').forEach(i=>{if(i.getAttribute('src')===o)i.setAttribute('src',n)})}
+  if(redraw)rerender()}catch(e){}}
+async function pollTick(){if(!me?.acct||document.hidden||POLL.busy)return;POLL.busy=true;POLL.last=Date.now();
+ try{await Promise.allSettled([freshImgs(),supportOK||Date.now()-POLL.sup>3e5?(POLL.sup=Date.now(),loadSupport()):0,loadNotifs(!notifOK&&Date.now()-notifAt>3e5)])}finally{POLL.busy=false}}
+function pollArm(){clearTimeout(POLL.timer);if(document.hidden)return;POLL.timer=setTimeout(async()=>{await pollTick();pollArm()},pollMs())}
+const pollWake=()=>{if(document.hidden){clearTimeout(POLL.timer);POLL.gone=POLL.gone||Date.now();return}
+ const away=POLL.gone?Date.now()-POLL.gone:0;POLL.gone=0;POLL.act=Date.now();freshImgs();
+ if(away>6e5)POLL.full=true;
+ if(me?.acct&&Date.now()-POLL.last>15e3){clearTimeout(POLL.timer);pollTick().finally(pollArm)}else pollArm()};
+document.addEventListener('visibilitychange',pollWake);addEventListener('pageshow',e=>{if(e.persisted)pollWake()});addEventListener('online',()=>{if(!document.hidden)pollWake()});
+for(const ev of ['pointerdown','keydown','touchstart','scroll'])addEventListener(ev,()=>{const idle=Date.now()-POLL.act>12e4;POLL.act=Date.now();if(idle&&!document.hidden){if(me?.acct&&Date.now()-POLL.last>3e4){clearTimeout(POLL.timer);pollTick().finally(pollArm)}else pollArm()}},{passive:true,capture:true});
+pollArm();
 const V={
  home:()=>head('Aetheria Academy')+`<section class="hrow">${CONTENT.about.map(a=>`<div class="box"><h3>${a[0]}</h3><p>${a[1]||'รอเพิ่มข้อมูล'}</p></div>`).join('')}</section><h2>ข่าวสารและประกาศ</h2><div class="grid">${sorted().slice(0,3).map(newsCard).join('')||'<p>ยังไม่มีประกาศ</p>'}</div>${me?'':'<p>เข้าสู่ระบบเพื่อดูประกาศเฉพาะสมาชิก</p>'}<h2>กิจกรรมที่กำลังจะจัด</h2><div class="grid">${data.news.filter(n=>n.event_date&&n.event_date>=new Date().toLocaleDateString('sv')&&!['จบแล้ว','ยกเลิก'].includes(n.status)).sort((a,b)=>a.event_date.localeCompare(b.event_date)).map(newsCard).join('')||'<p>ยังไม่มีกิจกรรมที่กำลังจะจัด</p>'}</div><p class="row"><a class="btn" href="#map">เปิดแผนที่โรงเรียน</a><a class="btn" href="#education">ระบบการศึกษาและคู่มือ</a></p>${me?'':'<div class="hsplit"><div><h2>เข้าสู่ระบบ</h2>'+loginForm()+'</div><div>'+contactBox()+'</div></div>'}`,
  about:()=>head('แนะนำโรงเรียน')+CONTENT.about.map(a=>`<div class="box"><h3>${a[0]}</h3><p>${a[1]||'รอเพิ่มข้อมูล'}</p></div>`).join(''),
@@ -1086,7 +1200,13 @@ function render(){
  if(pv){const p=data.posts.find(x=>x.id===pv);if(p)app.insertAdjacentHTML('beforeend',`<div class="modal"><div class="sheet" role="dialog" aria-modal="true" aria-label="รายละเอียดโพสต์"><div class="row"><button type="button" class="btn small" data-closepv>✕ ปิด</button></div>${postCard(p)}</div></div>`);else pv=null}
  if(crop)app.insertAdjacentHTML('beforeend',cropHtml());if(dlg){app.insertAdjacentHTML('beforeend',dlgHtml());if(dlg.need)setTimeout(()=>$('#dlgin')?.focus(),0)}document.body.style.overflow=(pv||crop||dlg)?'hidden':'';paintChat();
  paint();restoreForms(kept)}
-function go(){route=location.hash.slice(1);draft=editing=confirmDel=viewing=ed=openC=pv=crop=dlg=replyTo=null;ms.pend=null;ms.link='';navigating=true;try{render()}finally{navigating=false}scrollTo(0,0)}
+function go(){route=location.hash.slice(1);draft=editing=confirmDel=viewing=ed=openC=pv=crop=dlg=replyTo=null;ms.pend=null;ms.link='';
+ const w=imgWant(),h=location.hash,r0=route,first=()=>{navigating=true;try{render()}finally{navigating=false}scrollTo(0,0)};
+ if(!(w.length&&STORE.imgMissing(data,w)))return first();
+ // รูปของหน้านี้ยังไม่อยู่ในแคช: หน้าแก้ไขรอรูปครบก่อนสร้างฉบับร่าง ส่วนหน้าโปรไฟล์วาดทันทีแล้วเติมรูปเมื่อมาถึง
+ const later=STORE.ensure(data,w);
+ if(r0==='my-profile'){later.then(()=>{if(location.hash===h)first()});return}
+ first();later.then(()=>{if(location.hash===h&&route===r0)render()})}
 addEventListener('hashchange',go);
 addEventListener('hashchange',()=>{if(location.hash==='#notifications'){PUSH.st='checking';pushRefresh().then(pushPaint)}});
 // กันกดซ้ำ: การกระทำเดียวกันที่ยังทำไม่เสร็จจะถูกข้าม และปุ่มที่กดจะถูกล็อกไว้ชั่วคราว
@@ -1099,7 +1219,7 @@ async function png(id){const m=data.members.find(x=>x.id===id),c=document.create
  if(window.claude)throw Error('มุมมองนี้บันทึกไฟล์ไม่ได้ ให้แคปหน้าจอบัตรแทน');
  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset,lk=Object.keys(d).find(k=>LOCKED.includes(k));guard(async()=>{
- if(d.switch){STORE.setActive(d.switch);draft=null;await refresh();navigating=true;try{render()}finally{navigating=false}toast('สลับตัวละครแล้ว')}
+ if(d.switch){STORE.setActive(d.switch);draft=null;await refresh('me');navigating=true;try{render()}finally{navigating=false}toast('สลับตัวละครแล้ว')}
   else if(d.pv){pv=openC=d.pv;render()}
   else if(d.nopen!==undefined){await notifOpenItem(d.nopen)}
   else if('nreadall' in d){await notifReadAll()}
@@ -1135,15 +1255,15 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
   else if(d.dcm){if(confirmDel!==d.dcm){confirmDel=d.dcm;render();return}await STORE.delComment(d.dcm);confirmDel=null;await refreshSocial();rerender();toast('ลบความคิดเห็นแล้ว')}
   else if('bnreset' in d){draft.banner={...BN};render()}
   else if('verify' in d){await STORE.verifyEmail();await refresh();render();toast('ยืนยันอีเมลแล้ว (จำลอง)')}
-  else if(d.review){const [k,id,st]=d.review.split('|'),run=async()=>{await STORE.review(k,id,st);await refresh();render();toast('อัปเดตสถานะแล้ว')};
+  else if(d.review){const [k,id,st]=d.review.split('|'),run=async()=>{await STORE.review(k,id,st);await refresh('me core acct roles');render();toast('อัปเดตสถานะแล้ว')};
    if(st==='suspended'||st==='rejected'){const who=k==='accounts'?(data.accounts.find(a=>a.id===id)?.username||''):(data.members.find(m=>m.id===id)?.full_name||''),sus=st==='suspended';
     askConfirm({title:sus?'ยืนยันระงับ?':'ยืนยันปฏิเสธ?',danger:true,ok:sus?'ระงับ':'ปฏิเสธ',text:`${sus?'ระงับ':'ปฏิเสธ'}${k==='accounts'?'บัญชี':'ตัวละคร'} “${who}” ใช่ไหม${sus?' บัญชีที่ถูกระงับจะใช้งานเนื้อหาในเว็บไม่ได้จนกว่าจะอนุมัติใหม่ (ข้อมูลไม่ถูกลบ)':''}`,run})}
    else await run()}
   else if('dlgok' in d){const f=dlg&&dlg.run;if(!f)return;if(dlg.need&&($('#dlgin')?.value||'').trim()!==dlg.need)throw Error('พิมพ์ข้อความยืนยันให้ตรงก่อน');dlg=null;render();await f()}
   else if('dlgx' in d){dlg=null;render()}
   else if(d.delacct){const a=data.accounts.find(x=>x.id===d.delacct);if(!a)return;askConfirm({title:'ลบบัญชีถาวร',danger:true,need:a.username,ok:'ลบบัญชีถาวร',text:`ลบบัญชี “${a.username}” จะลบตัวละคร โปรไฟล์ โพสต์ คอมเมนต์ ไลก์ รูป และข้อความแชตทั้งหมดของบัญชีนี้ และกู้คืนไม่ได้ (ถ้าแค่ต้องการหยุดใช้งานชั่วคราว ให้ใช้ "ระงับ" แทน)`,run:async()=>{await STORE.deleteAccount(a.id);await refresh();render();toast('ลบบัญชีแล้ว')}})}
-  else if(d.use){STORE.setActive(d.use);await refresh();location.hash='my-profile'}
-  else if(d.delchar){if(confirmDel!==d.delchar){confirmDel=d.delchar;render();return}await STORE.remove('members',d.delchar);confirmDel=null;await refresh();render();toast('ลบตัวละครแล้ว')}
+  else if(d.use){STORE.setActive(d.use);await refresh('me');location.hash='my-profile'}
+  else if(d.delchar){if(confirmDel!==d.delchar){confirmDel=d.delchar;render();return}await STORE.remove('members',d.delchar);confirmDel=null;await refresh('me core acct social roles');render();toast('ลบตัวละครแล้ว')}
   else if(d.demo){const l=b.closest('form');l.elements.namedItem('id').value=d.demo;l.elements.namedItem('pw').focus()}
  else if('logout' in d){await STORE.logout();await refresh();draft=null;location.hash='home';render()}
  else if(d.role){drole=d.role;render()} else if(d.place){place=d.place;render()}
@@ -1154,12 +1274,12 @@ document.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)r
  else if('new' in d){editing={isNew:true,row:tab==='members'?{role:'student',status:'ปกติ'}:tab==='news'?{category:CATS[0],published:new Date().toLocaleDateString('sv'),visibility:'members',status:''}:{x:50,y:50}};render();$('#edit').scrollIntoView()}
  else if(d.edit){editing={isNew:false,row:data[tab].find(r=>r.id===d.edit)};render();$('#edit').scrollIntoView()}
  else if(d.cardof){const box=$('#admcard');box.innerHTML=`<h3>บัตรของ ${esc(d.cardof)}</h3><p class="meta">แก้ข้อความบนบัตรได้จากปุ่ม “แก้ไข” ของสมาชิก</p><canvas id="cardview" class="solo" data-member="${esc(d.cardof)}"></canvas><p><button class="btn" data-png="${esc(d.cardof)}">บันทึกบัตรเป็นรูป</button></p>`;paint();box.scrollIntoView()}
- else if(d.wipe){if(confirmDel!=='wipe'+d.wipe){confirmDel='wipe'+d.wipe;render();return}await STORE.save('profiles',{member_id:d.wipe,avatar:'',card_photo:'',cover:'',intro:'',hobby:'',card:{},full_name:'',nickname:'',birthday:'',hometown:'',banner:{},music:{}});for(const x of photosOf(d.wipe))await STORE.remove('photos',x.id);confirmDel=null;await refresh();render();done()}
+ else if(d.wipe){if(confirmDel!=='wipe'+d.wipe){confirmDel='wipe'+d.wipe;render();return}await STORE.save('profiles',{member_id:d.wipe,avatar:'',card_photo:'',cover:'',intro:'',hobby:'',card:{},full_name:'',nickname:'',birthday:'',hometown:'',banner:{},music:{}});for(const x of photosOf(d.wipe))await STORE.remove('photos',x.id);confirmDel=null;await refresh('core');render();done()}
  else if(d.photo){viewing=d.photo;confirmDel=null;render();$('.viewer').scrollIntoView({block:'nearest'})}
  else if('close' in d){viewing=confirmDel=null;render()}
- else if(d.unphoto){if(confirmDel!==d.unphoto){confirmDel=d.unphoto;render();return}await STORE.remove('photos',d.unphoto);viewing=confirmDel=null;await refresh();render();toast('ลบรูปแล้ว')}
+ else if(d.unphoto){if(confirmDel!==d.unphoto){confirmDel=d.unphoto;render();return}await STORE.remove('photos',d.unphoto);viewing=confirmDel=null;await refresh('core');render();toast('ลบรูปแล้ว')}
  else if(d.pwreset){if(confirmDel!=='pw'+d.pwreset){confirmDel='pw'+d.pwreset;render();return}STORE.resetPassword(d.pwreset);confirmDel=null;await refresh();render();toast('กลับไปใช้รหัสชั่วคราวแล้ว')}
- else if(d.del){if(confirmDel!==d.del){confirmDel=d.del;render();return}if(tab==='members'&&d.del===me.id)throw Error('ลบบัญชีที่กำลังใช้อยู่ไม่ได้');await STORE.remove(tab,d.del);confirmDel=editing=null;await refresh();render();toast('ลบแล้ว')}
+ else if(d.del){if(confirmDel!==d.del){confirmDel=d.del;render();return}if(tab==='members'&&d.del===me.id)throw Error('ลบบัญชีที่กำลังใช้อยู่ไม่ได้');await STORE.remove(tab,d.del);confirmDel=editing=null;await refresh('me core acct social roles');render();toast('ลบแล้ว')}
  else if('reset' in d){if(confirmDel!=='reset'){confirmDel='reset';render();return}STORE.reset();await STORE.logout();await refresh();location.hash='home';render()}
 },lk&&lk+'='+d[lk],lk?b:null)});
 const onSubmit=(f,btn)=>{const fid=f.getAttribute('id');btn=btn||f.querySelector('button[type=submit],button:not([type])');guard(async()=>{
@@ -1169,15 +1289,15 @@ const onSubmit=(f,btn)=>{const fid=f.getAttribute('id');btn=btn||f.querySelector
   else if(fid==='newreply'){const pid=f.elements.namedItem('post').value,root=f.elements.namedItem('id').value;await STORE.addComment(pid,f.elements.namedItem('body').value,root);openC=pid;openR.add(root);replyTo=null;await refreshSocial();rerender(f);toast('ส่งการตอบกลับแล้ว')}
   else if(fid==='editcomment'){await STORE.editComment(f.elements.namedItem('id').value,f.elements.namedItem('body').value);ed=null;await refreshSocial();rerender(f);toast('แก้ไขแล้ว')}
   else if(fid==='register'){const v=Object.fromEntries(new FormData(f));if(v.pw!==v.again)throw Error('รหัสผ่านทั้งสองช่องไม่ตรงกัน');btn.disabled=true;try{await STORE.register(v.username,v.username,v.pw,v.cname,v.crole);await refresh();location.hash='my-chars'}finally{btn.disabled=false}}
-  else if(fid==='addchar'){await STORE.addChar(Object.fromEntries(new FormData(f)));await refresh();render();toast('ส่งตัวละครให้มาสเตอร์ตรวจแล้ว')}
+  else if(fid==='addchar'){await STORE.addChar(Object.fromEntries(new FormData(f)));await refresh('me core');render();toast('ส่งตัวละครให้มาสเตอร์ตรวจแล้ว')}
   else if(fid==='login')await login(f.elements.namedItem('id').value,f.elements.namedItem('pw')?.value);
- else if(fid==='addphoto'){btn.disabled=true;try{const file=f.elements.namedItem('file').files[0],caption=f.elements.namedItem('caption').value.trim();if(photosOf(me.id).length>=12)throw Error('ลงรูปได้สูงสุด 12 รูป');const image=await readPostImg(file);await STORE.save('photos',{id:crypto.randomUUID(),member_id:me.id,image,caption,created_at:new Date().toISOString()});await refresh();render();done()}finally{btn.disabled=false}}
+ else if(fid==='addphoto'){btn.disabled=true;try{const file=f.elements.namedItem('file').files[0],caption=f.elements.namedItem('caption').value.trim();if(photosOf(me.id).length>=12)throw Error('ลงรูปได้สูงสุด 12 รูป');const image=await readPostImg(file);await STORE.save('photos',{id:crypto.randomUUID(),member_id:me.id,image,caption,created_at:new Date().toISOString()});await refresh('core');render();done()}finally{btn.disabled=false}}
  else if(fid==='password'){const v=Object.fromEntries(new FormData(f));if(v.pw.length<8)throw Error('รหัสผ่านใหม่ต้องมีอย่างน้อย 8 ตัว');if(v.pw!==v.again)throw Error('รหัสผ่านใหม่ทั้งสองช่องไม่ตรงกัน');if(v.pw===v.old||(!STORE.live&&v.pw===CONFIG.demoPassword))throw Error('ตั้งรหัสใหม่ที่ต่างจากเดิม');btn.disabled=true;try{await STORE.changePassword(v.old,v.pw);tempPw=await STORE.usingTempPassword();render();done()}finally{btn.disabled=false}}
- else if(fid==='profile'){btn.disabled=true;try{const row=Object.fromEntries(['member_id','avatar','card_photo','cover','intro','hobby','card','full_name','nickname','birthday','hometown'].map(k=>[k,k==='card'?draft.card:(draft[k]||'').trim()]));row.banner=draft.banner;row.music=cleanMusic(draft.music);await STORE.save('profiles',row);await refresh();done()}finally{btn.disabled=false}}
+ else if(fid==='profile'){btn.disabled=true;try{const row=Object.fromEntries(['member_id','avatar','card_photo','cover','intro','hobby','card','full_name','nickname','birthday','hometown'].filter(k=>!['avatar','card_photo','cover'].includes(k)||draft[k]!==undefined).map(k=>[k,k==='card'?draft.card:(draft[k]||'').trim()]));row.banner=draft.banner;row.music=cleanMusic(draft.music);await STORE.save('profiles',row);await refresh('core');done()}finally{btn.disabled=false}}
  else if(fid==='edit'){const row=Object.fromEntries(new FormData(f));
   if(tab==='members'){row.id=row.id.toUpperCase();if(editing.isNew&&data.members.some(m=>m.id===row.id))throw Error('ID นี้มีอยู่แล้ว');if('auth_uid' in row)row.auth_uid=row.auth_uid||null}
   else{row.id=editing.isNew?tab[0]+Date.now().toString(36):editing.row.id;if('event_date' in row)row.event_date=row.event_date||null;if(tab==='places'){row.x=+row.x;row.y=+row.y}}
-  await STORE.save(tab,row);editing=null;await refresh();render();done()}
+  await STORE.save(tab,row);editing=null;await refresh('me core');render();done()}
 },'f:'+fid+':'+(f.elements.namedItem('id')?.value||''),btn)};
 document.addEventListener('submit',e=>{e.preventDefault();onSubmit(e.target,e.submitter)});
 // เผื่อเบราว์เซอร์ในแอป/แซนด์บ็อกซ์ที่บล็อกการส่งฟอร์ม: จับการกดปุ่มส่งเองโดยตรง
@@ -1191,7 +1311,7 @@ document.addEventListener('input',e=>{const t=e.target,d=t.dataset;
  else if('msq' in d)ms.q=t.value;
  else if(d.text&&draft)draft[d.text]=t.value;
  else if(d.bn&&draft){draft.banner[d.bn]=t.type==='range'?+t.value:t.value;paintBn()}else if(d.music&&draft){draft.music[d.music]=t.value}else if(d.pend&&ms.pend){ms.pend[d.pend]=t.value}else if(d.card&&draft){draft.card[d.card]=t.type==='checkbox'?t.checked:t.type==='range'?+t.value:t.value;paint()}});
-document.addEventListener('change',e=>{const t=e.target;if(t.dataset.pref){PREF[t.dataset.pref]=t.type==='checkbox'?t.checked:t.value;savePref();render()}else if(t.id==='cat'){cat=t.value;render()}else if('mlink' in t.dataset&&draft){guard(()=>musicLink(t.value))}else if(t.dataset.vis)guard(async()=>{try{await STORE.save('members',{id:t.dataset.vis,visibility:t.value});done()}finally{await refresh();render()}});else if(t.dataset.acctrole){const id=t.dataset.acctrole,nr=t.value,a=data.accounts.find(x=>x.id===id);askConfirm({title:'ยืนยันเปลี่ยนระดับสิทธิ์?',danger:nr==='member',ok:'เปลี่ยนสิทธิ์',text:`เปลี่ยนสิทธิ์ของ “${a?.username||''}” จาก ${AR[a?.account_role]||''} เป็น ${AR[nr]||nr}`,run:async()=>{try{await STORE.setRole(id,nr);toast('เปลี่ยนระดับสิทธิ์แล้ว')}finally{await refresh();render()}}})}else if(t.dataset.maxchar)guard(async()=>{try{await STORE.setMax(t.dataset.maxchar,t.value);toast('ปรับจำนวนตัวละครแล้ว')}finally{await refresh();render()}});else if(t.dataset.img&&t.files[0])guard(async()=>{const k=t.dataset.img,f=t.files[0];if(k==='avatar'||k==='card_photo'||(k==='cover'&&f.type!=='image/gif')){if(!/^image\/(jpeg|png|webp)$/.test(f.type))throw Error(k==='avatar'?'รูปโปรไฟล์ใช้ได้เฉพาะ JPG PNG WEBP':k==='card_photo'?'รูปบนบัตรใช้ได้เฉพาะ JPG PNG WEBP':'แบนเนอร์ใช้ได้เฉพาะ JPG PNG WEBP หรือ GIF');await startCrop(f,k);return}draft[k]=await readImg(f,k);render();toast('เพิ่มรูปแล้ว กดบันทึกเพื่อเก็บ')})});
+document.addEventListener('change',e=>{const t=e.target;if(t.dataset.pref){PREF[t.dataset.pref]=t.type==='checkbox'?t.checked:t.value;savePref();render()}else if(t.id==='cat'){cat=t.value;render()}else if('mlink' in t.dataset&&draft){guard(()=>musicLink(t.value))}else if(t.dataset.vis)guard(async()=>{try{await STORE.save('members',{id:t.dataset.vis,visibility:t.value});done()}finally{await refresh('me core');render()}});else if(t.dataset.acctrole){const id=t.dataset.acctrole,nr=t.value,a=data.accounts.find(x=>x.id===id);askConfirm({title:'ยืนยันเปลี่ยนระดับสิทธิ์?',danger:nr==='member',ok:'เปลี่ยนสิทธิ์',text:`เปลี่ยนสิทธิ์ของ “${a?.username||''}” จาก ${AR[a?.account_role]||''} เป็น ${AR[nr]||nr}`,run:async()=>{try{await STORE.setRole(id,nr);toast('เปลี่ยนระดับสิทธิ์แล้ว')}finally{await refresh('me core acct roles');render()}}})}else if(t.dataset.maxchar)guard(async()=>{try{await STORE.setMax(t.dataset.maxchar,t.value);toast('ปรับจำนวนตัวละครแล้ว')}finally{await refresh('me acct');render()}});else if(t.dataset.img&&t.files[0])guard(async()=>{const k=t.dataset.img,f=t.files[0];if(k==='avatar'||k==='card_photo'||(k==='cover'&&f.type!=='image/gif')){if(!/^image\/(jpeg|png|webp)$/.test(f.type))throw Error(k==='avatar'?'รูปโปรไฟล์ใช้ได้เฉพาะ JPG PNG WEBP':k==='card_photo'?'รูปบนบัตรใช้ได้เฉพาะ JPG PNG WEBP':'แบนเนอร์ใช้ได้เฉพาะ JPG PNG WEBP หรือ GIF');await startCrop(f,k);return}draft[k]=await readImg(f,k);render();toast('เพิ่มรูปแล้ว กดบันทึกเพื่อเก็บ')})});
 document.addEventListener('click',e=>{const m=e.target.closest('.menu'),inP=e.target.closest('.panel a,.panel button')&&!e.target.closest('[data-nretry],[data-nreadall]');document.querySelectorAll('.menu[open]').forEach(d=>{if(!m||inP||d!==m)d.open=false})});
 try{await STORE.init();await refresh();go();pushHeal();if(route==='notifications')pushRefresh().then(pushPaint);{const q=new URLSearchParams(location.search);if(q.get('push')){const u=location.pathname+location.search;history.replaceState(null,'',location.pathname+location.hash);pushOpen(u)}}}catch(e){$('#app').textContent='เชื่อมต่อฐานข้อมูลไม่ได้: '+e.message+' (ถ้ายังแก้ไม่ได้ ให้ส่งข้อความนี้ให้ผู้พัฒนา)'}
 })();
